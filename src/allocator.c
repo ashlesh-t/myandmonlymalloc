@@ -1,138 +1,112 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
-#include <stdlib.h>
 
 #include "myandonlymalloc.h"
 #include "pages.h"
 
-/* configuration */
-#define HEAP_ALLOCATED_CAP 1024
+/* ========================= */
+/* ===== Configuration ===== */
+/* ========================= */
+
+#define NUM_BINS 8
+#define ALIGNMENT 8
 
 /* ========================= */
 /* ===== Internal Types ==== */
 /* ========================= */
 
-typedef struct capacities_allocated {
-    size_t capacity;
-    size_t heap_allocated_cap;
-} ALLOCATED_CAPACITIES;
+typedef struct BlockHeader {
+    size_t size;                  /* total block size including header */
+    struct BlockHeader *next;     /* next free block in bin */
+    int free;                     /* 1 = free, 0 = allocated */
+} BlockHeader;
 
-typedef struct {
-    void  *start;
-    size_t size;
-} Chunk;
+typedef struct Arena {
+    void *memory;
+    size_t total_size;
 
-typedef struct {
-    size_t count;
-    size_t capacity;
-    Chunk *chunks;
-} Chunk_List;
+    BlockHeader *bins[NUM_BINS];
+} Arena;
 
 struct Allocator {
-    ALLOCATED_CAPACITIES caps;
-
-    char *heap;
-
-    Chunk_List allocated;
-    Chunk_List freed;
-    Chunk_List temp;
+    Arena arena;
 };
 
 /* ========================= */
-/* ==== Helper Functions === */
+/* ===== Helper Functions == */
 /* ========================= */
 
-static int chunk_compare(const void *a, const void *b) {
-    const Chunk *A = a;
-    const Chunk *B = b;
-
-    uintptr_t as = (uintptr_t)A->start;
-    uintptr_t bs = (uintptr_t)B->start;
-
-    if (as < bs) return -1;
-    if (as > bs) return 1;
-    return 0;
+static size_t align_up(size_t size) {
+    return (size + (ALIGNMENT - 1)) & ~(ALIGNMENT - 1);
 }
 
-static int chunk_list_find(const Chunk_List *list, void *ptr) {
-    if (!list || list->count == 0)
-        return -1;
-
-    Chunk target = { .start = ptr };
-
-    Chunk *res = bsearch(&target,
-                         list->chunks,
-                         list->count,
-                         sizeof(Chunk),
-                         chunk_compare);
-
-    if (!res)
-        return -1;
-
-    return (int)(res - list->chunks);
-}
-
-static int chunk_list_insert(Chunk_List *list, void *start, size_t size) {
-    if (!list || list->count >= list->capacity)
-        return -1;
-
-    size_t i = list->count++;
-
-    list->chunks[i].start = start;
-    list->chunks[i].size  = size;
-
-    /* insertion sort to keep sorted */
-    while (i > 0) {
-        uintptr_t prev = (uintptr_t)list->chunks[i - 1].start;
-        uintptr_t curr = (uintptr_t)list->chunks[i].start;
-
-        if (prev > curr) {
-            Chunk tmp = list->chunks[i - 1];
-            list->chunks[i - 1] = list->chunks[i];
-            list->chunks[i] = tmp;
-            i--;
-        } else break;
+static int size_to_bin(size_t size) {
+    size_t s = 32;   /* minimum block size */
+    for (int i = 0; i < NUM_BINS; i++) {
+        if (size <= s)
+            return i;
+        s <<= 1;
     }
-
-    return (int)i;
+    return NUM_BINS - 1;
 }
 
-static void chunk_list_remove(Chunk_List *list, size_t index) {
-    if (!list || index >= list->count)
-        return;
-
-    for (size_t i = index; i < list->count - 1; i++)
-        list->chunks[i] = list->chunks[i + 1];
-
-    list->count--;
+static void bin_insert(Arena *arena, BlockHeader *block) {
+    int bin = size_to_bin(block->size);
+    block->next = arena->bins[bin];
+    arena->bins[bin] = block;
 }
 
-static void chunk_list_merge(Chunk_List *dest, Chunk_List *src) {
-    if (!dest || !src)
-        return;
+static void bin_remove(Arena *arena, BlockHeader *block) {
+    int bin = size_to_bin(block->size);
 
-    dest->count = 0;
+    BlockHeader *curr = arena->bins[bin];
+    BlockHeader *prev = NULL;
 
-    for (size_t i = 0; i < src->count; ++i) {
-        Chunk c = src->chunks[i];
-
-        if (dest->count == 0) {
-            chunk_list_insert(dest, c.start, c.size);
-            continue;
+    while (curr) {
+        if (curr == block) {
+            if (prev)
+                prev->next = curr->next;
+            else
+                arena->bins[bin] = curr->next;
+            return;
         }
+        prev = curr;
+        curr = curr->next;
+    }
+}
 
-        Chunk *last = &dest->chunks[dest->count - 1];
+static BlockHeader *find_suitable_block(Arena *arena, size_t size) {
+    int bin = size_to_bin(size);
 
-        uintptr_t last_end =
-            (uintptr_t)last->start + last->size;
-
-        if (last_end == (uintptr_t)c.start) {
-            last->size += c.size;
-        } else {
-            chunk_list_insert(dest, c.start, c.size);
+    for (int i = bin; i < NUM_BINS; i++) {
+        BlockHeader *curr = arena->bins[i];
+        while (curr) {
+            if (curr->size >= size)
+                return curr;
+            curr = curr->next;
         }
     }
+
+    return NULL;
+}
+
+static void split_block(Arena *arena, BlockHeader *block, size_t size) {
+    size_t remaining = block->size - size;
+
+    if (remaining <= sizeof(BlockHeader) + ALIGNMENT)
+        return;
+
+    BlockHeader *new_block =
+        (BlockHeader *)((char *)block + size);
+
+    new_block->size = remaining;
+    new_block->free = 1;
+    new_block->next = NULL;
+
+    block->size = size;
+
+    bin_insert(arena, new_block);
 }
 
 /* ========================= */
@@ -141,13 +115,10 @@ static void chunk_list_merge(Chunk_List *dest, Chunk_List *src) {
 
 Allocator *allocator_create(void) {
 
-    size_t heap_capacity = pages_page_size() * 16; /* 16 pages heap */
-    size_t chunk_cap     = HEAP_ALLOCATED_CAP;
+    size_t heap_size = pages_page_size() * 16;
 
     size_t total_size =
-        sizeof(Allocator) +
-        sizeof(Chunk) * chunk_cap * 3 +
-        heap_capacity;
+        sizeof(Allocator) + heap_size;
 
     void *region = pages_request(total_size);
     if (!region)
@@ -155,32 +126,25 @@ Allocator *allocator_create(void) {
 
     memset(region, 0, total_size);
 
-    char *cursor = (char *)region;
+    Allocator *alloc = (Allocator *)region;
 
-    Allocator *alloc = (Allocator *)cursor;
-    cursor += sizeof(Allocator);
+    alloc->arena.memory =
+        (char *)region + sizeof(Allocator);
+    alloc->arena.total_size = heap_size;
 
-    alloc->caps.capacity = heap_capacity;
-    alloc->caps.heap_allocated_cap = chunk_cap;
+    /* initialize bins */
+    for (int i = 0; i < NUM_BINS; i++)
+        alloc->arena.bins[i] = NULL;
 
-    alloc->allocated.chunks = (Chunk *)cursor;
-    alloc->allocated.capacity = chunk_cap;
-    cursor += sizeof(Chunk) * chunk_cap;
+    /* initial single free block */
+    BlockHeader *initial =
+        (BlockHeader *)alloc->arena.memory;
 
-    alloc->freed.chunks = (Chunk *)cursor;
-    alloc->freed.capacity = chunk_cap;
-    cursor += sizeof(Chunk) * chunk_cap;
+    initial->size = heap_size;
+    initial->free = 1;
+    initial->next = NULL;
 
-    alloc->temp.chunks = (Chunk *)cursor;
-    alloc->temp.capacity = chunk_cap;
-    cursor += sizeof(Chunk) * chunk_cap;
-
-    alloc->heap = cursor;
-
-    /* whole heap initially free */
-    alloc->freed.count = 1;
-    alloc->freed.chunks[0].start = alloc->heap;
-    alloc->freed.chunks[0].size  = heap_capacity;
+    bin_insert(&alloc->arena, initial);
 
     return alloc;
 }
@@ -191,9 +155,7 @@ void allocator_destroy(Allocator *alloc) {
 
     size_t total_size =
         sizeof(Allocator) +
-        sizeof(Chunk) *
-        alloc->caps.heap_allocated_cap * 3 +
-        alloc->caps.capacity;
+        alloc->arena.total_size;
 
     pages_release(alloc, total_size);
 }
@@ -202,64 +164,60 @@ void *allocator_alloc(Allocator *alloc, size_t size) {
     if (!alloc || size == 0)
         return NULL;
 
-    chunk_list_merge(&alloc->temp, &alloc->freed);
-    alloc->freed = alloc->temp;
-    alloc->temp.count = 0;
+    size_t total =
+        align_up(size + sizeof(BlockHeader));
 
-    for (size_t i = 0; i < alloc->freed.count; i++) {
+    Arena *arena = &alloc->arena;
 
-        if (alloc->freed.chunks[i].size >= size) {
+    BlockHeader *block =
+        find_suitable_block(arena, total);
 
-            Chunk chunk = alloc->freed.chunks[i];
-            chunk_list_remove(&alloc->freed, i);
+    if (!block)
+        return NULL;
 
-            void *result = chunk.start;
-            size_t remaining = chunk.size - size;
+    bin_remove(arena, block);
 
-            if (chunk_list_insert(&alloc->allocated,
-                                  result,
-                                  size) < 0)
-                return NULL;
+    block->free = 0;
 
-            if (remaining > 0) {
-                chunk_list_insert(&alloc->freed,
-                                  (char *)result + size,
-                                  remaining);
-            }
+    split_block(arena, block, total);
 
-            return result;
-        }
-    }
-
-    return NULL;
+    return (char *)block + sizeof(BlockHeader);
 }
 
 void allocator_free(Allocator *alloc, void *ptr) {
     if (!alloc || !ptr)
         return;
 
-    int index = chunk_list_find(&alloc->allocated, ptr);
-    if (index < 0)
-        return;
+    BlockHeader *block =
+        (BlockHeader *)((char *)ptr - sizeof(BlockHeader));
 
-    chunk_list_insert(&alloc->freed,
-                      alloc->allocated.chunks[index].start,
-                      alloc->allocated.chunks[index].size);
+    block->free = 1;
 
-    chunk_list_remove(&alloc->allocated, (size_t)index);
+    bin_insert(&alloc->arena, block);
 }
 
 void allocator_dump_allocated(Allocator *alloc) {
     if (!alloc)
         return;
 
-    printf("Allocated Chunks (%zu):\n",
-           alloc->allocated.count);
+    Arena *arena = &alloc->arena;
 
-    for (size_t i = 0; i < alloc->allocated.count; i++) {
-        printf("Chunk %zu: start=%p size=%zu\n",
-               i,
-               alloc->allocated.chunks[i].start,
-               alloc->allocated.chunks[i].size);
+    printf("Allocated blocks:\n");
+
+    char *cursor = (char *)arena->memory;
+    char *end = cursor + arena->total_size;
+
+    while (cursor < end) {
+
+        BlockHeader *block =
+            (BlockHeader *)cursor;
+
+        if (!block->free) {
+            printf("Block %p size=%zu\n",
+                   (void *)(cursor + sizeof(BlockHeader)),
+                   block->size);
+        }
+
+        cursor += block->size;
     }
 }
