@@ -17,6 +17,9 @@ void bin_insert(BlockHeader **bin, BlockHeader *block)
         return;
 
     block->next = *bin;
+    block->prev = NULL;
+    if (*bin)
+        (*bin)->prev = block;
     *bin = block;
 }
 
@@ -27,6 +30,26 @@ BlockHeader *bin_pop(BlockHeader **bin)
 
     BlockHeader *block = *bin;
     *bin = block->next;
+    if (*bin)
+        (*bin)->prev = NULL;
     block->next = NULL;
+    block->prev = NULL;
     return block;
+}
+
+void bin_remove(BlockHeader **bin, BlockHeader *block)
+{
+    if (!bin || !block)
+        return;
+
+    if (block->prev)
+        block->prev->next = block->next;
+    else
+        *bin = block->next;
+
+    if (block->next)
+        block->next->prev = block->prev;
+
+    block->next = NULL;
+    block->prev = NULL;
 }

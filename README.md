@@ -188,7 +188,7 @@ This is the foundation of real-world allocators.
 
 #  Next Planned Upgrades
 
-- [ ] Coalescing adjacent free blocks
+   
 - [ ] Tree-based large block management
 - [ ] Multiple arenas (thread-local)
 - [ ] Garbage Collector
